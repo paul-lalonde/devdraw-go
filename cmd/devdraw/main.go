@@ -8,19 +8,26 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"runtime"
 	"strconv"
+	"syscall"
 
+	"github.com/paul-lalonde/devdraw-go/internal/backend/macgfx"
 	"github.com/paul-lalonde/devdraw-go/internal/devdraw"
 	"github.com/paul-lalonde/devdraw-go/internal/memdraw"
 )
 
+func init() {
+	// Cocoa requires the main thread.
+	runtime.LockOSThread()
+}
+
 var (
-	flagD    = flag.Bool("D", false, "ignored (for ps listings)")
-	flagF    = flag.Bool("f", false, "ignored (backward compat)")
-	flagG    = flag.Bool("g", false, "ignored (backward compat)")
-	flagB    = flag.Bool("b", false, "ignored (backward compat)")
-	srvName  = flag.String("s", "", "serve on named unix socket")
-	traceEnv int
+	flagD   = flag.Bool("D", false, "ignored (for ps listings)")
+	flagF   = flag.Bool("f", false, "ignored (backward compat)")
+	flagG   = flag.Bool("g", false, "ignored (backward compat)")
+	flagB   = flag.Bool("b", false, "ignored (backward compat)")
+	srvName = flag.String("s", "", "serve on named unix socket")
 )
 
 func main() {
@@ -31,14 +38,13 @@ func main() {
 		os.Exit(1)
 	}
 	flag.Parse()
-	if flag.NArg() != 0 {
-		flag.Usage()
-	}
+	// Extra positional args are ignored (C clients pass argv0 and "(devdraw)").
 
 	if err := memdraw.Init(); err != nil {
 		log.Fatalf("memimageinit: %v", err)
 	}
 
+	traceEnv := 0
 	if s := os.Getenv("DEVDRAWTRACE"); s != "" {
 		if v, err := strconv.Atoi(s); err == nil {
 			traceEnv = v
@@ -46,25 +52,42 @@ func main() {
 	}
 
 	if *srvName == "" {
-		// Legacy single-client mode: protocol on fd 3 (read) and fd 4 (write).
-		// The C devdraw dup's stdin/stdout to 3/4, then reopens 0/1 as /dev/null.
-		// Go's runtime has already set up stdin/stdout, so we work with fd 3/4 directly.
-		rfd := os.NewFile(uintptr(0), "rfd")
-		wfd := os.NewFile(uintptr(1), "wfd")
+		// Legacy single-client mode.
+		// The pipe is on fd 0 (read) and fd 1 (write).
+		// Move protocol off stdin/stdout so inadvertent prints
+		// don't corrupt the stream (matching C behavior exactly).
+		syscall.Dup2(0, 3)
+		syscall.Dup2(1, 4)
+		syscall.Close(0)
+		syscall.Close(1)
+		syscall.Open(os.DevNull, syscall.O_RDONLY, 0) // reopens as fd 0
+		syscall.Open(os.DevNull, syscall.O_WRONLY, 0)  // reopens as fd 1
+
+		rfd := os.NewFile(3, "rfd")
+		wfd := os.NewFile(4, "wfd")
 		if rfd == nil || wfd == nil {
 			log.Fatal("cannot open protocol fds")
 		}
-		// Reopen stdin/stdout as /dev/null
-		devNull, err := os.Open(os.DevNull)
-		if err == nil {
-			devNull.Close()
-		}
 
-		c := devdraw.NewClient(rfd, wfd, 100, traceEnv)
-		go devdraw.Serve(c)
-		// Main goroutine will run the backend event loop.
-		// For now, just block until the RPC goroutine exits.
-		select {}
+		// Create the macOS backend (sink set below).
+		be := macgfx.New(nil)
+
+		// Create the client, passing the backend.
+		// DPI is set by RpcAttach when the window is created.
+		c := devdraw.NewClient(rfd, wfd, 0, traceEnv, be)
+
+		// Wire the client as the event sink (Client implements EventSink).
+		be.SetSink(c)
+
+		// Start the RPC goroutine.
+		go func() {
+			// Wait for NSApp to finish launching before serving.
+			be.WaitStarted()
+			devdraw.Serve(c)
+		}()
+
+		// Run the Cocoa event loop on the main thread. Never returns.
+		be.RunEventLoop()
 	} else {
 		// Server mode: listen on unix socket.
 		// TODO: implement multi-client server mode

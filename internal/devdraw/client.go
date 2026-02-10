@@ -5,9 +5,12 @@ import (
 	"os"
 	"sync"
 
+	"github.com/paul-lalonde/devdraw-go/internal/backend"
 	"github.com/paul-lalonde/devdraw-go/internal/draw"
 	"github.com/paul-lalonde/devdraw-go/internal/memdraw"
 )
+
+var _ backend.EventSink = (*Client)(nil)
 
 const NHASH = 1 << 5
 const HASHMASK = NHASH - 1
@@ -45,7 +48,10 @@ type Client struct {
 	name     []DName
 	nameVers int
 
-	trace int
+	trace     int
+	drawDebug int
+
+	backend backend.Backend
 
 	// eventMu protects the keyboard and mouse event buffers.
 	eventMu   sync.Mutex
@@ -137,11 +143,12 @@ type Tagbuf struct {
 }
 
 // NewClient creates a new Client for the given file descriptors.
-func NewClient(rfd, wfd *os.File, dpi, trace int) *Client {
+func NewClient(rfd, wfd *os.File, dpi, trace int, be backend.Backend) *Client {
 	return &Client{
 		rfd:        rfd,
 		wfd:        wfd,
 		displayDPI: dpi,
 		trace:      trace,
+		backend:    be,
 	}
 }

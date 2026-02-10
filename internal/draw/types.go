@@ -225,6 +225,22 @@ const (
 
 // Keyboard constants.
 const (
-	Kalt = 0xF100
-	Kcmd = 0xF200
+	KF    = 0xF000
+	Khome = KF | 0x0D
+	Kup   = KF | 0x0E
+	Kpgup = KF | 0x0F
+	Kleft = KF | 0x11
+	Kright = KF | 0x12
+	Kdown  = 0x80
+	Kpgdown = KF | 0x13
+	Kins   = KF | 0x14
+	Kend   = KF | 0x18
+	Kesc   = 0x1b
+	Kdel   = 0x7f
+	Kbs    = 0x08
+	Kalt   = 0xF100
+	Kcmd   = 0xF200
 )
+
+// Snarf buffer size.
+const SnarfSize = 64 * 1024

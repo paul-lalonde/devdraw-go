@@ -15,6 +15,11 @@ import (
 // Serve reads draw protocol messages from the client pipe and dispatches them.
 // It runs on the RPC goroutine (one per client).
 func Serve(c *Client) {
+	defer func() {
+		if r := recover(); r != nil {
+			log.Printf("serveproc: PANIC: %v", r)
+		}
+	}()
 	for {
 		buf, err := proto.ReadMsg(c.rfd)
 		if err != nil {
@@ -31,12 +36,17 @@ func Serve(c *Client) {
 		}
 
 		if c.trace > 0 {
-			log.Printf("<- %+v", m)
+			log.Printf("<- type=%d tag=%d", m.Type, m.Tag)
 		}
 		runmsg(c, &m)
+		if c.trace > 0 {
+			log.Printf("   done type=%d tag=%d", m.Type, m.Tag)
+		}
 	}
 
-	// TODO: if c == client0, shut down backend and exit.
+	if c.backend != nil {
+		c.backend.RpcShutdown()
+	}
 }
 
 func runmsg(c *Client, m *proto.Wsysmsg) {
@@ -46,8 +56,14 @@ func runmsg(c *Client, m *proto.Wsysmsg) {
 		replymsg(c, m)
 
 	case proto.Tinit:
-		// TODO: call backend RpcAttach, draw_initdisplaymemimage
-		replyerror(c, m, "Tinit not yet implemented")
+		i, err := c.backend.RpcAttach(m.Label, m.Winsize)
+		if err != nil {
+			replyerror(c, m, err.Error())
+			return
+		}
+		DrawInitDisplayMemimage(c, i)
+		c.displayDPI = c.backend.DPI()
+		replymsg(c, m)
 
 	case proto.Trdmouse:
 		c.eventMu.Lock()
@@ -86,48 +102,69 @@ func runmsg(c *Client, m *proto.Wsysmsg) {
 		c.eventMu.Unlock()
 
 	case proto.Tmoveto:
-		// TODO: call backend RpcSetMouse
+		c.backend.RpcSetMouse(m.Mouse.XY)
 		replymsg(c, m)
 
 	case proto.Tcursor:
-		// TODO: call backend RpcSetCursor (with scalecursor for Tcursor)
+		if m.ArrowCursor != 0 {
+			c.backend.RpcSetCursor(nil, nil)
+		} else {
+			c2 := scaleCursor(&m.Cursor)
+			c.backend.RpcSetCursor(&m.Cursor, &c2)
+		}
 		replymsg(c, m)
 
 	case proto.Tcursor2:
-		// TODO: call backend RpcSetCursor
+		if m.ArrowCursor != 0 {
+			c.backend.RpcSetCursor(nil, nil)
+		} else {
+			c.backend.RpcSetCursor(&m.Cursor, &m.Cursor2)
+		}
 		replymsg(c, m)
 
 	case proto.Tbouncemouse:
-		// TODO: call backend RpcBounceMouse
+		c.backend.RpcBounceMouse(m.Mouse)
 		replymsg(c, m)
 
 	case proto.Tlabel:
-		// TODO: call backend RpcSetLabel
+		c.backend.RpcSetLabel(m.Label)
 		replymsg(c, m)
 
 	case proto.Trdsnarf:
-		// TODO: call backend RpcGetSnarf
-		m.Snarf = ""
+		m.Snarf = c.backend.RpcGetSnarf()
 		replymsg(c, m)
 
 	case proto.Twrsnarf:
-		// TODO: call backend RpcPutSnarf
+		c.backend.RpcPutSnarf(m.Snarf)
 		replymsg(c, m)
 
 	case proto.Trddraw:
-		// TODO: call draw_dataread
-		replyerror(c, m, "Trddraw not yet implemented")
+		data, err := DrawDataRead(c, int(m.Count))
+		if err != nil {
+			log.Printf("rddraw error: count=%d err=%v", m.Count, err)
+			replyerror(c, m, err.Error())
+		} else {
+			m.Count = uint32(len(data))
+			m.Data = data
+			replymsg(c, m)
+		}
 
 	case proto.Twrdraw:
-		// TODO: call draw_datawrite
-		replyerror(c, m, "Twrdraw not yet implemented")
+		if _, err := DrawDataWrite(c, m.Data[:m.Count]); err != nil {
+			if len(m.Data) > 0 {
+				log.Printf("wrdraw error: cmd=%c err=%v", m.Data[0], err)
+			}
+			replyerror(c, m, err.Error())
+		} else {
+			replymsg(c, m)
+		}
 
 	case proto.Ttop:
-		// TODO: call backend RpcTopWin
+		c.backend.RpcTopWin()
 		replymsg(c, m)
 
 	case proto.Tresize:
-		// TODO: call backend RpcResizeWindow
+		c.backend.RpcResizeWindow(m.Rect)
 		replymsg(c, m)
 
 	default:
@@ -231,7 +268,13 @@ func (c *Client) GfxKeystroke(ch rune) {
 			c.forceDPI = 225
 		}
 		c.eventMu.Unlock()
-		// TODO: call backend RpcResizeImg
+		if c.backend != nil {
+			img := c.backend.RpcResizeImg()
+			if img != nil {
+				c.GfxReplaceScreenImage(img)
+				c.GfxMouseResized()
+			}
+		}
 		return
 	}
 	if !c.kbd.alting {
@@ -359,6 +402,52 @@ func (c *Client) GfxAbortCompose() {
 // Called from the graphics thread with no locks held.
 func (c *Client) GfxReplaceScreenImage(img *memdraw.Memimage) {
 	c.drawMu.Lock()
+	om := c.screenImage
 	c.screenImage = img
+	img.ScreenRef = 1
+	c.mouseRect = img.R
+	if om != nil {
+		om.ScreenRef--
+		if om.ScreenRef == 0 {
+			memdraw.FreeMemimage(om)
+		}
+	}
+	c.displayDPI = c.backend.DPI()
 	c.drawMu.Unlock()
+	c.GfxMouseResized()
+}
+
+// scaleCursor doubles a 16x16 cursor to fill the 32x32 Cursor2 format.
+func scaleCursor(c *draw.Cursor) draw.Cursor2 {
+	var c2 draw.Cursor2
+	c2.Offset = draw.Pt(c.Offset.X*2, c.Offset.Y*2)
+	for y := 0; y < 16; y++ {
+		for x := 0; x < 2; x++ {
+			// Expand each byte horizontally and vertically.
+			b := c.Clr[y*2+x]
+			var expanded uint16
+			for bit := 0; bit < 8; bit++ {
+				if b&(1<<uint(7-bit)) != 0 {
+					expanded |= 3 << uint(14-bit*2)
+				}
+			}
+			c2.Clr[(y*2)*4+x*2] = byte(expanded >> 8)
+			c2.Clr[(y*2)*4+x*2+1] = byte(expanded)
+			c2.Clr[(y*2+1)*4+x*2] = byte(expanded >> 8)
+			c2.Clr[(y*2+1)*4+x*2+1] = byte(expanded)
+
+			b = c.Set[y*2+x]
+			expanded = 0
+			for bit := 0; bit < 8; bit++ {
+				if b&(1<<uint(7-bit)) != 0 {
+					expanded |= 3 << uint(14-bit*2)
+				}
+			}
+			c2.Set[(y*2)*4+x*2] = byte(expanded >> 8)
+			c2.Set[(y*2)*4+x*2+1] = byte(expanded)
+			c2.Set[(y*2+1)*4+x*2] = byte(expanded >> 8)
+			c2.Set[(y*2+1)*4+x*2+1] = byte(expanded)
+		}
+	}
+	return c2
 }

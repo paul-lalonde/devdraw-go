@@ -85,19 +85,26 @@ func ChanNChan(c uint32) int {
 }
 
 // ChanToString converts a channel descriptor to its string representation
-// (e.g., "r8g8b8a8" for RGBA32).
+// (e.g., "x8r8g8b8" for XRGB32). Channels are stored MSB-first in the
+// uint32, so we reverse the byte order before iterating, matching the
+// C chantostr implementation.
 func ChanToString(c uint32) string {
 	typeChar := [NChan]byte{'r', 'g', 'b', 'k', 'a', 'm', 'x'}
+	// Reverse byte order so we can iterate LSB-first and print MSB-first.
+	var rc uint32
+	for tmp := c; tmp != 0; tmp >>= 8 {
+		rc = rc<<8 | (tmp & 0xFF)
+	}
 	buf := make([]byte, 0, 16)
-	for c != 0 {
-		t := TYPE(c)
-		n := NBITS(c)
+	for rc != 0 {
+		t := TYPE(rc)
+		n := NBITS(rc)
 		if t < 0 || t >= NChan {
 			return ""
 		}
 		buf = append(buf, typeChar[t])
 		buf = append(buf, fmt.Sprintf("%d", n)...)
-		c >>= 8
+		rc >>= 8
 	}
 	return string(buf)
 }

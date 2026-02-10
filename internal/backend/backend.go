@@ -45,6 +45,9 @@ type Backend interface {
 
 	// RpcShutdown cleanly shuts down the backend.
 	RpcShutdown()
+
+	// DPI returns the current display DPI.
+	DPI() int
 }
 
 // EventSink receives events from the backend (keyboard, mouse, resize).
